@@ -25,21 +25,16 @@ Also usable locally for the parts that need no kernel:
 
 import ast
 import functools
-import html
 import http.server
-import io
 import json
 import keyword
 import math
 import os
 import re
 import signal
-import stat
 import sys
-import tempfile
 import threading
 import time
-import tokenize
 import urllib.parse
 import urllib.request
 
@@ -59,9 +54,7 @@ SECRETS = [s for s in (HF_TOKEN,) if s]
 _current_stage = ["fetch"]
 _client = [None]  # NotebookClient while cells run, for SIGTERM
 
-FORM_ASSIGN = re.compile(r"^(?P<indent>[ \t]*)(?P<name>[^\W\d]\w*)[ \t]*=(?!=)[ \t]*(?P<value>.*?)[ \t]*$")
-PARAM_COMMENT = re.compile(r"^#[ \t]*@param\b")
-IPYTHON_LINE = re.compile(r"^[ \t]*(?:[^\W\d]\w*[ \t]*=[ \t]*)?[!%]")
+FORM_FIELD = re.compile(r"^(?P<indent>[ \t]*)(?P<name>[^\W\d]\w*)[ \t]*=[ \t]*(?P<value>.*?)[ \t]*(?P<comment>#[ \t]*@param\b.*)$")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
@@ -78,10 +71,9 @@ def shorten(text, limit):
 
 
 def write_atomic(path, data):
-    # Exclusive temp file avoids following a pre-planted symlink at a predictable .tmp path.
-    fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=os.path.dirname(path) or ".")
+    tmp = path + ".tmp"
     try:
-        with os.fdopen(fd, "wb") as fh:
+        with open(tmp, "wb") as fh:
             fh.write(data)
         os.replace(tmp, path)
     except BaseException:
@@ -272,32 +264,6 @@ def cell_tags(cell):
     return (cell.get("metadata") or {}).get("tags") or []
 
 
-def _param_comments(source):
-    def scan(text):
-        found = {}
-        try:
-            for tok in tokenize.generate_tokens(io.StringIO(text).readline):
-                if tok.type == tokenize.COMMENT and PARAM_COMMENT.match(tok.string):
-                    found[tok.start[0]] = (tok.start[1], tok.string)
-        except (tokenize.TokenError, IndentationError):
-            return found, False
-        return found, True
-
-    found, ok = scan(source)
-    if ok:
-        return found
-    # IPython `!`/`%` escapes (e.g. `out = !echo don't`) can carry unmatched quotes;
-    # blank them and their `\` continuations so Python form fields in the same cell still parse.
-    cleaned, skipping = [], False
-    for line in source.split("\n"):
-        if skipping or IPYTHON_LINE.match(line):
-            cleaned.append("")
-            skipping = line.rstrip("\r").endswith("\\")
-        else:
-            cleaned.append(line)
-    return scan("\n".join(cleaned))[0]
-
-
 def set_parameters(cells, params, new_cell):
     """Sets `params` in the notebook's `cells`: each value replaces the default
     of the Colab form fields with its name; the rest go into a new cell (made
@@ -307,19 +273,13 @@ def set_parameters(cells, params, new_cell):
     form. Returns the names set in form fields and the names set in the new
     cell."""
     in_form = set()
-    edits = []
     for cell in cells:
         if cell.get("cell_type") != "code":
             continue
-        source = cell_source(cell)
-        comments = _param_comments(source)
-        if not comments:
-            continue
-        lines = source.split("\n")
+        lines = cell_source(cell).split("\n")
         changed = False
-        for line_no, (col, comment) in comments.items():
-            line = lines[line_no - 1]
-            m = FORM_ASSIGN.match(line[:col])
+        for i, line in enumerate(lines):
+            m = FORM_FIELD.match(line)
             if m and m.group("name") in params:
                 name = m.group("name")
                 try:
@@ -327,24 +287,16 @@ def set_parameters(cells, params, new_cell):
                 except SyntaxError:
                     raise ValueError("the form field %s goes on past its line, so it cannot be set: "
                                      "change it in the notebook" % name) from None
-                eol = "\r" if line.endswith("\r") else ""
-                lines[line_no - 1] = "%s%s = %r  %s%s" % (m.group("indent"), name, params[name], comment, eol)
+                lines[i] = "%s%s = %r  %s" % (m.group("indent"), name, params[name], m.group("comment"))
                 in_form.add(name)
                 changed = True
         if changed:
-            edits.append((cell, "\n".join(lines)))
+            cell["source"] = "\n".join(lines)
     rest = [k for k in params if k not in in_form]
-    kept = [c for c in cells if "injected-parameters" not in cell_tags(c)]
+    cells[:] = [c for c in cells if "injected-parameters" not in cell_tags(c)]
     if rest:
-        param_cells = [i for i, c in enumerate(kept) if "parameters" in cell_tags(c)]
-        if len(param_cells) > 1:
-            raise ValueError("the notebook has more than one cell tagged 'parameters', "
-                             "so parameters cannot be injected")
-        at = param_cells[0] + 1 if param_cells else 0
-        kept.insert(at, new_cell("# Parameters\n" + "\n".join("%s = %r" % (k, params[k]) for k in rest)))
-    for cell, updated in edits:
-        cell["source"] = updated
-    cells[:] = kept
+        at = next((i + 1 for i, c in enumerate(cells) if "parameters" in cell_tags(c)), 0)
+        cells.insert(at, new_cell("# Parameters\n" + "\n".join("%s = %r" % (k, params[k]) for k in rest)))
     return sorted(in_form), rest
 
 
@@ -506,56 +458,9 @@ def run_cells(nb, ipynb_path):
     return total
 
 
-def _request_segments(path):
-    raw = path.split("#", 1)[0].split("?", 1)[0]
-    unquoted = urllib.parse.unquote(raw, errors="surrogateescape")
-    if "\x00" in unquoted:
-        return None, False
-    trailing_slash = unquoted.endswith("/")
-    segments = []
-    for seg in unquoted.split("/"):
-        if not seg or seg == ".":
-            continue
-        if seg == "..":
-            if not segments:
-                return None, False
-            segments.pop()
-            continue
-        segments.append(seg)
-    return segments, trailing_slash
-
-
-def _open_confined(root, segments, want_dir):
-    flags_dir = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    # O_NONBLOCK prevents opening a FIFO from blocking the handler thread before fstat rejects it.
-    flags_leaf = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    fd = None
-    try:
-        fd = os.open(root, flags_dir)
-        if not segments:
-            return fd, os.fstat(fd)
-        for seg in segments[:-1]:
-            nxt = os.open(seg, flags_dir, dir_fd=fd)
-            os.close(fd)
-            fd = nxt
-        nxt = os.open(segments[-1], flags_dir if want_dir else flags_leaf, dir_fd=fd)
-        os.close(fd)
-        fd = nxt
-        st = os.fstat(fd)
-        if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
-            os.close(fd)
-            return None, None
-        return fd, st
-    except OSError:
-        if fd is not None:
-            os.close(fd)
-        return None, None
-
-
 class ResultsHandler(http.server.SimpleHTTPRequestHandler):
-    """Lists and serves /content/outputs without following symlinks outside it. A download is
-    activity for as long as it runs; the host's health probe, every few seconds while a forward
-    is open, is not."""
+    """Lists and serves /content/outputs. A download is activity for as long as it runs; the
+    host's health probe, every few seconds while a forward is open, is not."""
 
     def end_headers(self):
         # The notebook's own pages are served on a local address that later forwards reuse. In a
@@ -566,85 +471,12 @@ class ResultsHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         super().end_headers()
 
-    def _list_directory_fd(self, fd, segments):
-        try:
-            items = []
-            for name in sorted(os.listdir(fd), key=str.lower):
-                try:
-                    st = os.lstat(name, dir_fd=fd)
-                except OSError:
-                    continue
-                # Omit symlinks and special files so listings never point outside /content/outputs.
-                if stat.S_ISDIR(st.st_mode):
-                    items.append((name + "/", urllib.parse.quote(name, safe="", errors="surrogateescape") + "/"))
-                elif stat.S_ISREG(st.st_mode):
-                    items.append((name, urllib.parse.quote(name, safe="", errors="surrogateescape")))
-        except OSError:
-            self.send_error(404, "No permission to list directory")
-            return None
-        display = html.escape("/" + "/".join(segments) + ("/" if segments else ""), quote=True)
-        title = "Directory listing for %s" % display
-        rows = [
-            "<!DOCTYPE HTML>",
-            '<html lang="en">',
-            "<head>",
-            '<meta charset="utf-8">',
-            "<title>%s</title>" % title,
-            "</head>",
-            "<body>",
-            "<h1>%s</h1>" % title,
-            "<hr>",
-            "<ul>",
-        ]
-        for label, href in items:
-            rows.append('<li><a href="%s">%s</a></li>' % (href, html.escape(label, quote=True)))
-        rows.extend(["</ul>", "<hr>", "</body>", "</html>", ""])
-        encoded = "\n".join(rows).encode("utf-8", "replace")
-        buf = io.BytesIO(encoded)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.end_headers()
-        return buf
-
     def send_head(self):
-        segments, trailing_slash = _request_segments(self.path)
-        if segments is None:
-            self.send_error(404, "File not found")
-            return None
-        fd, st = _open_confined(self.directory, segments, want_dir=trailing_slash)
-        if fd is None:
-            self.send_error(404, "File not found")
-            return None
-        if stat.S_ISDIR(st.st_mode):
-            try:
-                if not trailing_slash:
-                    location = "/" + "".join(
-                        urllib.parse.quote(s, safe="", errors="surrogateescape") + "/" for s in segments
-                    )
-                    query = urllib.parse.urlsplit(self.path).query
-                    if query:
-                        location += "?" + query
-                    self.send_response(301)
-                    self.send_header("Location", location)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return None
-                # A folder is always listed, even with an index.html in it: the listing is where the results are found.
-                return self._list_directory_fd(fd, segments)
-            finally:
-                os.close(fd)
-        fh = os.fdopen(fd, "rb")
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", self.guess_type(segments[-1]))
-            self.send_header("Content-Length", str(st.st_size))
-            self.send_header("Last-Modified", self.date_time_string(st.st_mtime))
-            self.end_headers()
-            return fh
-        except BaseException:
-            fh.close()
-            raise
+        # A folder is always listed, even with an index.html in it: the listing is where the results are found.
+        path = self.translate_path(self.path)
+        if os.path.isdir(path) and urllib.parse.urlsplit(self.path).path.endswith("/"):
+            return self.list_directory(path)
+        return super().send_head()
 
     def copyfile(self, source, outputfile):
         last = time.monotonic()
@@ -825,26 +657,6 @@ def self_test():
     check("form only drops old", [c["source"] for c in stale], ["epochs = 3  # @param", "train(epochs)"])
     raises("multiline form", lambda: set_parameters([code('values = [  # @param {type:"raw"}\n    1,\n]')], {"values": [3]}, new_cell))
 
-    tricky = [
-        code('msg = "hi # @param"  # @param {type:"string"}\r\nnote = "literal # @param"\r\nx = 1  # see # @param'),
-        code('doc = """\nepochs = 1  # @param {type:"integer"}\n"""'),
-        code('%%capture\ncap = 1  # @param {type:"integer"}'),
-        code("out = !echo don't\n!echo \\\n  don't\nsteps = 1  # @param {type:\"integer\"}"),
-    ]
-    check("tokenize form result",
-          set_parameters(tricky, {"msg": "bye", "note": "n", "x": 2, "epochs": 5, "cap": 7, "steps": 9}, new_cell),
-          (["cap", "msg", "steps"], ["note", "x", "epochs"]))
-    check("tokenize form string literal + crlf", tricky[1]["source"],
-          "msg = 'bye'  # @param {type:\"string\"}\r\nnote = \"literal # @param\"\r\nx = 1  # see # @param")
-    check("tokenize triple quote untouched", tricky[2]["source"], 'doc = """\nepochs = 1  # @param {type:"integer"}\n"""')
-    check("tokenize python cell magic", tricky[3]["source"], '%%capture\ncap = 7  # @param {type:"integer"}')
-    check("tokenize shell escape cell", tricky[4]["source"], "out = !echo don't\n!echo \\\n  don't\nsteps = 9  # @param {type:\"integer\"}")
-    dup_cells = [code("a = 1  # @param"), code("b = 2", "parameters"), code("c = 3", "parameters")]
-    raises("duplicate parameters cells", lambda: set_parameters(dup_cells, {"a": 9, "d": 4}, new_cell))
-    check("duplicate parameters leaves cells unchanged", dup_cells[0]["source"], "a = 1  # @param")
-    dup_form = [code("a = 1  # @param", "parameters"), code("b = 2", "parameters")]
-    check("duplicate parameters form-only ok", set_parameters(dup_form, {"a": 9}, new_cell), (["a"], []))
-
     lines = []
     echo = Echo(lines.append, every=10)
     echo.write("plain\nhalf", 0)
@@ -868,32 +680,23 @@ def self_test():
     SECRETS.append("hf_secret")
     check("shorten redacts before cut", shorten("raised for hf_secret", 16), "raised for ***")
 
-    import http.client
+    import tempfile
     import types
 
     with tempfile.TemporaryDirectory() as td:
-        outside = os.path.join(td, "outside")
-        outputs = os.path.join(td, "outputs")
-        sub = os.path.join(outputs, "sub")
-        os.makedirs(outside)
-        os.makedirs(sub)
-        secret_path = os.path.join(outside, "secret.txt")
-        with open(secret_path, "wb") as fh:
-            fh.write(b"TOPSECRET")
-        with open(os.path.join(outputs, "ok.txt"), "wb") as fh:
-            fh.write(b"ok")
-        with open(os.path.join(sub, "nested.txt"), "wb") as fh:
-            fh.write(b"nested")
-        with open(os.path.join(sub, "index.html"), "wb") as fh:
-            fh.write(b"<h1>index</h1>")
-        os.symlink(secret_path, os.path.join(outputs, "link_file"))
-        os.symlink(outside, os.path.join(outputs, "link_dir"))
-        os.symlink(os.path.join(outputs, "ok.txt"), os.path.join(outputs, "link_inside"))
-        os.symlink(os.path.join(outside, "missing"), os.path.join(outputs, "dangling"))
-        os.mkfifo(os.path.join(outputs, "pipe"))
+        target = os.path.join(td, "target.txt")
+        write_atomic(target, b"old")
+        try:
+            write_atomic(target, None)
+            failures.append("write_atomic write error")
+            print("FAIL write_atomic write error: no TypeError")
+        except TypeError:
+            pass
+        with open(target, "rb") as fh:
+            check("write_atomic keeps target on write error", fh.read(), b"old")
+        check("write_atomic cleans .tmp on write error", os.path.exists(target + ".tmp"), False)
 
-        atomic_dir = os.path.join(td, "atomic")
-        blocker = os.path.join(atomic_dir, "dir_blocker")
+        blocker = os.path.join(td, "dir_blocker")
         os.makedirs(blocker)
         try:
             write_atomic(blocker, b"x")
@@ -901,96 +704,38 @@ def self_test():
             print("FAIL write_atomic dir error: no OSError")
         except OSError:
             pass
-        check("write_atomic cleans temp on error", [n for n in os.listdir(atomic_dir) if n.startswith(".tmp.")], [])
+        check("write_atomic cleans .tmp on replace error", os.path.exists(blocker + ".tmp"), False)
 
+        html_path = os.path.join(td, "run.html")
         fake_nbconvert = types.ModuleType("nbconvert")
+
         class _FakeExporter:
             def from_notebook_node(self, _nb):
                 return "<p>hf_secret</p>", {}
+
         fake_nbconvert.HTMLExporter = _FakeExporter
         prev_nbconvert = sys.modules.get("nbconvert")
         sys.modules["nbconvert"] = fake_nbconvert
-        html_path = os.path.join(atomic_dir, "run.html")
         try:
             check("save_html success", save_html({}, html_path), True)
             with open(html_path, "rb") as fh:
                 check("save_html redacts", fh.read(), b"<p>***</p>")
+            def _fail_write(_p, _d):
+                raise OSError("disk full")
+
             orig_write_atomic = globals()["write_atomic"]
-            globals()["write_atomic"] = lambda _p, _d: (_ for _ in ()).throw(OSError("disk full"))
+            globals()["write_atomic"] = _fail_write
             try:
                 check("save_html write failure returns False", save_html({}, html_path), False)
+                check("save_html removes stale html", os.path.exists(html_path), False)
+                check("save_html failure without prior html", save_html({}, html_path), False)
             finally:
                 globals()["write_atomic"] = orig_write_atomic
-            check("save_html removes stale html", os.path.exists(html_path), False)
         finally:
             if prev_nbconvert is None:
                 sys.modules.pop("nbconvert", None)
             else:
                 sys.modules["nbconvert"] = prev_nbconvert
-
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(ResultsHandler, directory=outputs))
-        port = srv.server_address[1]
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
-        thread.start()
-        try:
-            def req(method, path, srv_port=port):
-                conn = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
-                try:
-                    conn.request(method, path)
-                    resp = conn.getresponse()
-                    return resp.status, dict(resp.getheaders()), resp.read()
-                finally:
-                    conn.close()
-
-            st, hdrs, body = req("GET", "/health")
-            check("results health", (st, body), (200, b"ok"))
-            st, hdrs, body = req("GET", "/ok.txt")
-            check("results file", (st, body), (200, b"ok"))
-            check("results csp", hdrs.get("Content-Security-Policy", "").startswith("sandbox "), True)
-            check("results nosniff", hdrs.get("X-Content-Type-Options"), "nosniff")
-            st, hdrs, body = req("HEAD", "/ok.txt")
-            check("results head", (st, hdrs.get("Content-Length"), body), (200, "2", b""))
-            st, _, body = req("GET", "/sub/nested.txt")
-            check("results nested file", (st, body), (200, b"nested"))
-            st, hdrs, _ = req("GET", "/sub")
-            check("results dir redirect", (st, hdrs.get("Location")), (301, "/sub/"))
-            st, hdrs, _ = req("GET", "//sub")
-            check("results double slash redirect", (st, hdrs.get("Location")), (301, "/sub/"))
-            st, hdrs, _ = req("GET", "/sub/..")
-            check("results root redirect", (st, hdrs.get("Location")), (301, "/"))
-            st, _, body = req("GET", "/sub/")
-            listing_sub = body.decode("utf-8")
-            check("results dir always listed", (st, "index.html" in listing_sub and "nested.txt" in listing_sub), (200, True))
-            st, _, body = req("GET", "/")
-            listing = body.decode("utf-8")
-            check("results root lists real entries", (st, "ok.txt" in listing and "sub/" in listing), (200, True))
-            for hidden in ("link_file", "link_dir", "link_inside", "dangling", "pipe"):
-                check("results omits " + hidden, hidden in listing, False)
-            for bad in (
-                "/ok.txt/", "/link_file", "/link_dir", "/link_dir/", "/link_dir/secret.txt",
-                "/link_inside", "/dangling", "/pipe", "/../outside/secret.txt",
-                "/%2e%2e/outside/secret.txt", "/sub/../../outside/secret.txt", "/ok.txt%00",
-            ):
-                st, _, body = req("GET", bad)
-                check("results rejects " + bad, (st, b"TOPSECRET" in body), (404, False))
-
-            sym_root = os.path.join(td, "sym_outputs")
-            os.symlink(outside, sym_root)
-            srv2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(ResultsHandler, directory=sym_root))
-            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
-            t2.start()
-            try:
-                for p in ("/", "/secret.txt"):
-                    st, _, body = req("GET", p, srv2.server_address[1])
-                    check("results symlink root " + p, (st, b"TOPSECRET" in body), (404, False))
-            finally:
-                srv2.shutdown()
-                srv2.server_close()
-                t2.join(timeout=5)
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            thread.join(timeout=5)
 
     SECRETS.pop()
     print("%d checks failed" % len(failures) if failures else "OK")
